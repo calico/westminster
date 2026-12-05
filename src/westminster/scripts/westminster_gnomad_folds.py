@@ -171,6 +171,12 @@ def main():
         help="Skip SNP scoring; only fit classifiers on existing scores",
     )
     class_group.add_argument(
+        "--scores_only",
+        default=False,
+        action="store_true",
+        help="Score SNPs only; skip the classifiers",
+    )
+    class_group.add_argument(
         "--cn",
         dest="class_name",
         default=None,
@@ -330,6 +336,9 @@ def main():
             snp_folds(call_args)
             if gcp_backend:
                 relocate_gcp_scores(call_args.out_dir, local_models_dir, fold_crosses)
+
+    if args.scores_only:
+        return
 
     ################################################################
     # fit classifiers
