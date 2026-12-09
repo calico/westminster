@@ -210,3 +210,48 @@ def test_relocate_cleanup_errors(tmp_path, monkeypatch, error):
     else:
         with pytest.raises(PermissionError):
             relocate_gcp_scores("eqtl/merge", models_dir, ["f0c0"])
+
+
+def test_split_scores_matches_per_set_files(tmp_path):
+    from baskerville.snps import write_quantiles
+    from westminster.multi import split_scores
+
+    rng = np.random.default_rng(0)
+    sets = np.array(
+        [b"common", b"rare", b"novel", b"rare", b"common", b"novel", b"common"]
+    )
+    snp_idx = np.array([0, 0, 2, 3, 4, 6, 6], dtype=np.int32)  # pairs, sorted by SNP
+    gene_idx = np.array([0, 1, 1, 0, 1, 0, 1], dtype=np.int32)
+    merged = tmp_path / "all"
+    merged.mkdir()
+    (merged / "targets_cov.txt").write_text("targets")
+    with h5py.File(merged / "scores.h5", "w") as h:
+        h["snp"] = np.array([s + b":chr1:%d:A:T" % i for i, s in enumerate(sets)])
+        h["chr"] = np.array([b"chr1"] * 7)
+        h["pos"] = np.arange(7, dtype="uint32")
+        h["ref_allele"] = np.array([b"A"] * 7)
+        h["alt_allele"] = np.array([b"T"] * 7)
+        h["gene_ids"] = np.array([b"g0", b"g1"])
+        h["snp_idx"], h["gene_idx"] = snp_idx, gene_idx
+        h["cov/logD2"] = rng.normal(size=(7, 3)).astype("float16")
+        h["covgene/logFC"] = rng.normal(size=(7, 2)).astype("float16")
+        write_quantiles(h, ["cov/logD2", "covgene/logFC"])
+        cov, covgene = h["cov/logD2"][:], h["covgene/logFC"][:]
+
+    out = {s: tmp_path / s for s in ["common", "rare", "novel"]}
+    split_scores(str(merged), {s: str(d) for s, d in out.items()}, chunk=2)
+
+    for s, d in out.items():
+        rows = np.where(sets == s.encode())[0]
+        pairs = np.isin(snp_idx, rows)
+        with h5py.File(d / "scores.h5") as h:
+            assert list(h["snp"][:]) == [b"chr1:%d:A:T" % i for i in rows]
+            assert (h["cov/logD2"][:] == cov[rows]).all()
+            assert (h["covgene/logFC"][:] == covgene[pairs]).all()
+            assert (rows[h["snp_idx"][:]] == snp_idx[pairs]).all()
+            assert (h["gene_idx"][:] == gene_idx[pairs]).all()
+            expect = np.nanquantile(cov[rows], h["quantiles"][:], axis=0).T.astype(
+                "float16"
+            )
+            assert (h["cov/logD2_quantiles"][:] == expect).all()
+        assert (d / "targets_cov.txt").exists()

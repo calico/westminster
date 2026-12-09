@@ -95,7 +95,10 @@ def link_merge_scores(
     sources_file = ensemble_dir / "sources.json"
     if ensemble_dir.is_symlink() or (
         ensemble_dir.exists()
-        and (not sources_file.is_file() or json.loads(sources_file.read_text()) != sources)
+        and (
+            not sources_file.is_file()
+            or json.loads(sources_file.read_text()) != sources
+        )
     ):
         raise FileExistsError(
             f"{ensemble_dir} has different or unknown sources; use a new output directory"
@@ -225,3 +228,69 @@ def nonzero_h5(h5_file: str, stat_keys):
             return False
     else:
         return False
+
+
+def split_scores(
+    in_dir: str, out_dirs: dict, copy_quantiles: bool = False, chunk=65536
+):
+    """Split a merged scores.h5 into one file per set.
+
+    SNP IDs must be ``<set>:<rest>`` (gnomad merge_sets.py); outputs keep ``<rest>``.
+    ``out_dirs`` maps set -> output dir. SNP-indexed rows and SNP-gene pairs are
+    subset and ``snp_idx`` renumbered. Quantiles are recomputed per set, or copied
+    when ``copy_quantiles`` (they came from a normalization file).
+    """
+    from baskerville.snps import write_quantiles
+
+    with h5py.File(f"{in_dir}/scores.h5", "r") as src:
+        kind, rest = np.char.partition(src["snp"][:], b":")[:, [0, 2]].T
+        keys = []
+        src.visititems(
+            lambda k, o: keys.append(k) if isinstance(o, h5py.Dataset) else None
+        )
+        stats = [k for k in keys if "/" in k and not k.endswith("_quantiles")]
+        quants = [k for k in keys if k.endswith("_quantiles")]
+        snp_keys = [k for k in stats if k.startswith("cov/")]
+        pair_keys = [k for k in stats if not k.startswith("cov/")]
+        snp_idx = src["snp_idx"][:] if "snp_idx" in src else None
+        for name, out_dir in out_dirs.items():
+            rows = kind == name.encode()
+            os.makedirs(out_dir, exist_ok=True)
+            for t in Path(in_dir).glob("targets_*.txt"):
+                shutil.copy(t, out_dir)
+            with h5py.File(f"{out_dir}/scores.h5", "w") as dst:
+                dst["snp"] = rest[rows]
+                for k in ["chr", "pos", "ref_allele", "alt_allele"]:
+                    dst[k] = src[k][:][rows]
+                for k in ["quantiles", "gene_ids"]:
+                    if k in src:
+                        dst[k] = src[k][:]
+                for k in snp_keys:
+                    _copy_rows(src[k], dst, k, rows, chunk)
+                if snp_idx is not None:
+                    pairs = rows[snp_idx]
+                    dst["snp_idx"] = (np.cumsum(rows) - 1)[snp_idx[pairs]].astype(
+                        np.int32
+                    )
+                    dst["gene_idx"] = src["gene_idx"][:][pairs]
+                    for k in pair_keys:
+                        _copy_rows(src[k], dst, k, pairs, chunk)
+                if copy_quantiles:
+                    for k in quants:
+                        dst[k] = src[k][:]
+                else:
+                    write_quantiles(dst, snp_keys + pair_keys)
+
+
+def _copy_rows(ds, dst, key, mask, chunk):
+    """Write ``ds[mask]`` to ``dst[key]``, reading ``chunk`` rows at a time."""
+    out = dst.create_dataset(
+        key, shape=(int(mask.sum()),) + ds.shape[1:], dtype=ds.dtype
+    )
+    o = 0
+    for s in range(0, ds.shape[0], chunk):
+        m = mask[s : s + chunk]
+        if m.any():
+            block = ds[s : s + chunk][m]
+            out[o : o + len(block)] = block
+            o += len(block)

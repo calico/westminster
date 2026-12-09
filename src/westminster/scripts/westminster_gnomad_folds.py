@@ -21,13 +21,16 @@ from argparse import (
 import copy
 import itertools
 import os
+import shutil
 
 import slurmrunner
 
 from gcprunner.argparse_helpers import add_argparse_group
 from baskerville import utils
-from baskerville.scripts.hound_snp_folds import snp_folds
-from westminster.multi import gcp_mirror_dir, relocate_gcp_scores
+from baskerville.scripts.hound_snp_folds import ensemble_scores, snp_folds
+from westminster.multi import gcp_mirror_dir, relocate_gcp_scores, split_scores
+
+GNOMAD_SETS = ("common", "rare", "novel")
 
 """
 westminster_gnomad_folds
@@ -311,10 +314,6 @@ def main():
         ################################################################
         # score SNPs
 
-        # merge study/tissue variants
-        rare_vcf_file = f"{args.gnomad_vcf_dir}/rare{args.variants_label}.vcf"
-        common_vcf_file = f"{args.gnomad_vcf_dir}/common{args.variants_label}.vcf"
-
         # GCP models are read-only; fetch per config, then relocate into the embed layout.
         # Copy args because snp_folds rewrites local paths.
         gcp_backend = getattr(args, "backend", None) == "gcp"
@@ -323,11 +322,9 @@ def main():
             f"f{fi}c{ci}" for ci in range(args.crosses) for fi in range(args.num_folds)
         ]
 
-        for kind in (f"rare{args.variants_label}", f"common{args.variants_label}"):
+        def score(kind):
             call_args = copy.copy(args)
-            call_args.vcf_file = (
-                rare_vcf_file if kind.startswith("rare") else common_vcf_file
-            )
+            call_args.vcf_file = f"{args.gnomad_vcf_dir}/{kind}.vcf"
             call_args.out_dir = f"{gnomad_out_dir}/{kind}"
             call_args.embed = not gcp_backend
             call_args.gcp_fetch_output = gcp_mirror_dir(
@@ -336,6 +333,38 @@ def main():
             snp_folds(call_args)
             if gcp_backend:
                 relocate_gcp_scores(call_args.out_dir, local_models_dir, fold_crosses)
+
+        # A merged all<label>.vcf (gnomad merge_sets.py) is scored once and split
+        # per set, so sets share clustered windows; otherwise score each set.
+        label = args.variants_label
+        merged = f"all{label}"
+        if os.path.isfile(f"{args.gnomad_vcf_dir}/{merged}.vcf"):
+            ens = f"{args.models_dir}/ensemble/{gnomad_out_dir}"
+            if not all(
+                os.path.isfile(f"{ens}/{s}{label}/scores.h5") for s in GNOMAD_SETS
+            ):
+                score(merged)
+                for sub in fold_crosses:
+                    d = f"{args.models_dir}/{sub}/{gnomad_out_dir}"
+                    split_scores(
+                        f"{d}/{merged}",
+                        {s: f"{d}/{s}{label}" for s in GNOMAD_SETS},
+                        copy_quantiles=args.norm_subdir is not None,
+                    )
+                for s in GNOMAD_SETS:
+                    os.makedirs(f"{ens}/{s}{label}", exist_ok=True)
+                    ensemble_scores(
+                        f"{ens}/{s}{label}",
+                        [
+                            f"{args.models_dir}/{sub}/{gnomad_out_dir}/{s}{label}"
+                            for sub in fold_crosses
+                        ],
+                    )
+                for sub in fold_crosses + ["ensemble"]:
+                    shutil.rmtree(f"{args.models_dir}/{sub}/{gnomad_out_dir}/{merged}")
+        else:
+            for s in ("rare", "common"):
+                score(f"{s}{label}")
 
     if args.scores_only:
         return
