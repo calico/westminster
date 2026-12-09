@@ -255,3 +255,19 @@ def test_split_scores_matches_per_set_files(tmp_path):
             )
             assert (h["cov/logD2_quantiles"][:] == expect).all()
         assert (d / "targets_cov.txt").exists()
+
+
+@pytest.mark.parametrize("bad_id", [b"rs1", b"other:rs1", b"rare:", b"common"])
+def test_split_scores_rejects_bad_ids_before_writing(tmp_path, bad_id):
+    from westminster.multi import split_scores
+
+    with h5py.File(tmp_path / "scores.h5", "w") as h:
+        h["snp"] = np.array([b"common:rs0", bad_id])
+    directory = tmp_path / "common"
+    directory.mkdir()
+    existing = directory / "scores.h5"
+    existing.write_bytes(b"previous scores")
+    with pytest.raises(ValueError, match=bad_id.decode()):
+        split_scores(tmp_path, {"common": directory, "rare": tmp_path / "rare"})
+    assert existing.read_bytes() == b"previous scores"
+    assert not (tmp_path / "rare").exists()

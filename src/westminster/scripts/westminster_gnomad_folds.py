@@ -13,21 +13,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # =========================================================================
+import copy
+import itertools
+import json
+import os
+import shutil
 from argparse import (
     ArgumentDefaultsHelpFormatter,
     ArgumentParser,
     BooleanOptionalAction,
 )
-import copy
-import itertools
-import os
-import shutil
+from pathlib import Path
 
+import h5py
 import slurmrunner
-
-from gcprunner.argparse_helpers import add_argparse_group
 from baskerville import utils
 from baskerville.scripts.hound_snp_folds import ensemble_scores, snp_folds
+from gcprunner.argparse_helpers import add_argparse_group
+
 from westminster.multi import gcp_mirror_dir, relocate_gcp_scores, split_scores
 
 GNOMAD_SETS = ("common", "rare", "novel")
@@ -44,6 +47,14 @@ def has_gene_stat(snp_stat: str) -> bool:
     return any(
         k.startswith("covgene/") or k.startswith("gene/") for k in snp_stat.split(",")
     )
+
+
+def score_attribute(score_file, name):
+    try:
+        with h5py.File(score_file, "r") as scores:
+            return scores.attrs.get(name)
+    except FileNotFoundError:
+        return None
 
 
 ################################################################################
@@ -297,8 +308,20 @@ def main():
         if args.num_folds == 0:
             raise ValueError(f"No models found in {args.models_dir}")
 
-    # extract output subdirectory name
-    gnomad_out_dir = args.out_dir
+    folds = (
+        range(args.num_folds)
+        if args.fold_subset_list is None
+        else [int(fi) for fi in args.fold_subset_list.split(",")]
+    )
+
+    def fold_crosses(selected):
+        return [f"f{fi}c{ci}" for ci in range(args.crosses) for fi in selected]
+
+    def run_dir(sub):
+        return Path(f"{args.models_dir}/{sub}/{args.out_dir}")
+
+    selected_runs = fold_crosses(folds)
+    label = args.variants_label
 
     # split SNP stats and normalize to HDF5 keys
     # baskerville stores stats with prefix: cov/, covgene/, gene/
@@ -310,61 +333,92 @@ def main():
         else:
             snp_stats.append(f"cov/{s}")
 
-    if not args.metrics_only:
+    if args.metrics_only:
+        ensemble_sets = ("rare", "common")
+    else:
         ################################################################
         # score SNPs
 
         # GCP models are read-only; fetch per config, then relocate into the embed layout.
         # Copy args because snp_folds rewrites local paths.
         gcp_backend = getattr(args, "backend", None) == "gcp"
-        local_models_dir = args.models_dir
-        fold_crosses = [
-            f"f{fi}c{ci}" for ci in range(args.crosses) for fi in range(args.num_folds)
-        ]
 
-        def score(kind):
+        def score(kind, selected):
             call_args = copy.copy(args)
+            call_args.fold_subset_list = ",".join(map(str, selected))
             call_args.vcf_file = f"{args.gnomad_vcf_dir}/{kind}.vcf"
-            call_args.out_dir = f"{gnomad_out_dir}/{kind}"
+            call_args.out_dir = f"{args.out_dir}/{kind}"
             call_args.embed = not gcp_backend
             call_args.gcp_fetch_output = gcp_mirror_dir(
-                local_models_dir, call_args.out_dir
+                args.models_dir, call_args.out_dir
             )
             snp_folds(call_args)
             if gcp_backend:
-                relocate_gcp_scores(call_args.out_dir, local_models_dir, fold_crosses)
+                relocate_gcp_scores(
+                    call_args.out_dir, args.models_dir, fold_crosses(selected)
+                )
 
-        # A merged all<label>.vcf (gnomad merge_sets.py) is scored once and split
-        # per set, so sets share clustered windows; otherwise score each set.
-        label = args.variants_label
+        # Each merged run shares clustered windows across all three sets.
         merged = f"all{label}"
         if os.path.isfile(f"{args.gnomad_vcf_dir}/{merged}.vcf"):
-            ens = f"{args.models_dir}/ensemble/{gnomad_out_dir}"
-            if not all(
-                os.path.isfile(f"{ens}/{s}{label}/scores.h5") for s in GNOMAD_SETS
-            ):
-                score(merged)
-                for sub in fold_crosses:
-                    d = f"{args.models_dir}/{sub}/{gnomad_out_dir}"
+            ensemble_sets = GNOMAD_SETS
+            missing = [
+                fi
+                for fi in folds
+                if any(
+                    score_attribute(run_dir(sub) / f"{s}{label}/scores.h5", "split_set")
+                    != s
+                    for sub in fold_crosses([fi])
+                    for s in GNOMAD_SETS
+                )
+            ]
+            if missing:
+                score(merged, missing)
+                for sub in fold_crosses(missing):
+                    d = run_dir(sub)
                     split_scores(
-                        f"{d}/{merged}",
-                        {s: f"{d}/{s}{label}" for s in GNOMAD_SETS},
+                        d / merged,
+                        {s: d / f"{s}{label}" for s in GNOMAD_SETS},
                         copy_quantiles=args.norm_subdir is not None,
                     )
-                for s in GNOMAD_SETS:
-                    os.makedirs(f"{ens}/{s}{label}", exist_ok=True)
-                    ensemble_scores(
-                        f"{ens}/{s}{label}",
-                        [
-                            f"{args.models_dir}/{sub}/{gnomad_out_dir}/{s}{label}"
-                            for sub in fold_crosses
-                        ],
-                    )
-                for sub in fold_crosses + ["ensemble"]:
-                    shutil.rmtree(f"{args.models_dir}/{sub}/{gnomad_out_dir}/{merged}")
+                for sub in fold_crosses(missing) + ["ensemble"]:
+                    shutil.rmtree(run_dir(sub) / merged)
         else:
+            ensemble_sets = ()
             for s in ("rare", "common"):
-                score(f"{s}{label}")
+                score(f"{s}{label}", folds)
+
+    # Rebuild a merged ensemble whenever its selected fold inputs change.
+    # Metrics-only also accepts legacy ensembles, which have no source record.
+    for s in ensemble_sets:
+        set_dir = f"{s}{label}"
+        ensemble_dir = run_dir("ensemble") / set_dir
+        ensemble_file = ensemble_dir / "scores.h5"
+        fold_dirs = [run_dir(sub) / set_dir for sub in selected_runs]
+        recorded = score_attribute(ensemble_file, "fold_sources")
+        if (
+            args.metrics_only
+            and recorded is None
+            and all(
+                score_attribute(d / "scores.h5", "split_set") is None for d in fold_dirs
+            )
+        ):
+            continue
+        sources = json.dumps(
+            [
+                (sub, (d / "scores.h5").stat().st_mtime_ns)
+                for sub, d in zip(selected_runs, fold_dirs)
+            ]
+        )
+        if recorded != sources:
+            if args.metrics_only:
+                parser.error(
+                    f"{ensemble_file} does not match the selected folds; run scoring first"
+                )
+            ensemble_dir.mkdir(parents=True, exist_ok=True)
+            ensemble_scores(ensemble_dir, fold_dirs)
+            with h5py.File(ensemble_file, "r+") as h5:
+                h5.attrs["fold_sources"] = sources
 
     if args.scores_only:
         return
@@ -386,57 +440,22 @@ def main():
     classify_stats += [",".join(pair) for pair in itertools.combinations(snp_stats, 2)]
 
     jobs = []
-    for ci in range(args.crosses):
-        for fi in range(args.num_folds):
-            it_dir = f"{args.models_dir}/f{fi}c{ci}"
-            it_out_dir = f"{it_dir}/{gnomad_out_dir}"
+    for sub in [*selected_runs, "ensemble"]:
+        d = run_dir(sub)
+        scores_rare_file = d / f"rare{label}/scores.h5"
+        scores_common_file = d / f"common{label}/scores.h5"
+        scores_time = max(
+            scores_rare_file.stat().st_mtime_ns, scores_common_file.stat().st_mtime_ns
+        )
 
-            for snp_stat in classify_stats:
-                stat_label = snp_stat.replace(",", "-").replace("/", "-")
-                class_out_dir = f"{it_out_dir}/class{args.variants_label}-{stat_label}"
-                if args.class_name is not None:
-                    class_out_dir += f"-{args.class_name}"
-
-                if not os.path.isfile(f"{class_out_dir}/stats.txt"):
-                    scores_rare_file = (
-                        f"{it_out_dir}/rare{args.variants_label}/scores.h5"
-                    )
-                    scores_common_file = (
-                        f"{it_out_dir}/common{args.variants_label}/scores.h5"
-                    )
-
-                    cmd_class = f"{cmd_base} -o {class_out_dir}"
-                    cmd_class += f" --stat {snp_stat}"
-                    if has_gene_stat(snp_stat):
-                        cmd_class += f" --gene_agg {args.gene_agg}"
-                    cmd_class += f" {scores_rare_file} {scores_common_file}"
-
-                    j = slurmrunner.Job(
-                        cmd_class,
-                        "gnomad",
-                        f"{class_out_dir}.out",
-                        f"{class_out_dir}.err",
-                        queue="standard",
-                        cpu=16,
-                        mem=60000,
-                        time="1-0:0:0",
-                    )
-                    jobs.append(j)
-
-    # ensemble classifier jobs
-    ensemble_out_dir = f"{args.models_dir}/ensemble/{gnomad_out_dir}"
-    ens_rare_dir = f"{ensemble_out_dir}/rare{args.variants_label}"
-    ens_common_dir = f"{ensemble_out_dir}/common{args.variants_label}"
-
-    for snp_stat in classify_stats:
-        stat_label = snp_stat.replace(",", "-").replace("/", "-")
-        class_out_dir = f"{ensemble_out_dir}/class{args.variants_label}-{stat_label}"
-        if args.class_name is not None:
-            class_out_dir += f"-{args.class_name}"
-
-        if not os.path.isfile(f"{class_out_dir}/stats.txt"):
-            scores_rare_file = f"{ens_rare_dir}/scores.h5"
-            scores_common_file = f"{ens_common_dir}/scores.h5"
+        for snp_stat in classify_stats:
+            stat_label = snp_stat.replace(",", "-").replace("/", "-")
+            class_out_dir = f"{d}/class{label}-{stat_label}"
+            if args.class_name is not None:
+                class_out_dir += f"-{args.class_name}"
+            stats_file = Path(class_out_dir) / "stats.txt"
+            if stats_file.is_file() and stats_file.stat().st_mtime_ns >= scores_time:
+                continue
 
             cmd_class = f"{cmd_base} -o {class_out_dir}"
             cmd_class += f" --stat {snp_stat}"

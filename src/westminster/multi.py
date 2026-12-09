@@ -243,7 +243,14 @@ def split_scores(
     from baskerville.snps import write_quantiles
 
     with h5py.File(f"{in_dir}/scores.h5", "r") as src:
-        kind, rest = np.char.partition(src["snp"][:], b":")[:, [0, 2]].T
+        ids = src["snp"][:]
+        kind, _, rest = np.char.partition(ids, b":").T
+        valid = np.isin(kind, [s.encode() for s in out_dirs]) & (rest != b"")
+        if not valid.all():
+            raise ValueError(
+                f"Invalid merged SNP ID {ids[np.argmax(~valid)]!r} in {src.filename}; "
+                f"expected <set>:<id> with set in {', '.join(out_dirs)}"
+            )
         keys = []
         src.visititems(
             lambda k, o: keys.append(k) if isinstance(o, h5py.Dataset) else None
@@ -258,7 +265,9 @@ def split_scores(
             os.makedirs(out_dir, exist_ok=True)
             for t in Path(in_dir).glob("targets_*.txt"):
                 shutil.copy(t, out_dir)
-            with h5py.File(f"{out_dir}/scores.h5", "w") as dst:
+            out_file = Path(out_dir) / "scores.h5"
+            partial = out_file.with_suffix(".h5.partial")
+            with h5py.File(partial, "w") as dst:
                 dst["snp"] = rest[rows]
                 for k in ["chr", "pos", "ref_allele", "alt_allele"]:
                     dst[k] = src[k][:][rows]
@@ -280,6 +289,8 @@ def split_scores(
                         dst[k] = src[k][:]
                 else:
                     write_quantiles(dst, snp_keys + pair_keys)
+                dst.attrs["split_set"] = name
+            os.replace(partial, out_file)
 
 
 def _copy_rows(ds, dst, key, mask, chunk):
