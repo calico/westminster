@@ -98,6 +98,38 @@ def main():
         help="Output directory for tables and plots",
     )
     snp_group.add_argument(
+        "-m",
+        "--mix_dtype",
+        dest="mix_dtype",
+        default="float32",
+        choices=["float32", "bfloat16", "float16"],
+        help="Mixed precision dtype",
+    )
+    snp_group.add_argument(
+        "--allow_tf32",
+        default=False,
+        action="store_true",
+        help="Allow TF32 for float32 ops (cuDNN, cuBLAS, Triton) instead of strict IEEE float32",
+    )
+    snp_group.add_argument(
+        "--delta_hydra",
+        default=False,
+        action="store_true",
+        help="Exact dual-stream BF16 delta scoring for Hydra (d_state=1) models (strict IEEE FP32 ref + batched BF16 deltas)",
+    )
+    snp_group.add_argument(
+        "--delta_batch_size",
+        default=4,
+        type=int,
+        help="Number of alternate alleles to batch per window under --delta_hydra",
+    )
+    snp_group.add_argument(
+        "--compile",
+        default=False,
+        action="store_true",
+        help="Compile the model with torch.compile",
+    )
+    snp_group.add_argument(
         "--rc",
         dest="rc",
         default=False,
